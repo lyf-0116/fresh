@@ -14,11 +14,14 @@ export type RouteByMethod<T> = {
 export interface StaticRouteDef<T> {
   pattern: string | URLPattern;
   byMethod: RouteByMethod<T>;
+  notAllowed: T | null;
 }
 
 export interface DynamicRouteDef<T> {
   pattern: URLPattern;
   byMethod: RouteByMethod<T>;
+  notAllowed: T | null;
+  specificity: RouteSpecificity;
 }
 
 function newByMethod<T>(): RouteByMethod<T> {
@@ -46,6 +49,7 @@ export interface Router<T> {
     pathname: string,
     item: T,
   ): void;
+  addNotAllowed(pathname: string, item: T): void;
   match(method: Method, url: URL): RouteResult<T>;
   getAllowedMethods(pattern: string): string[];
 }
@@ -53,6 +57,88 @@ export interface Router<T> {
 export const IS_PATTERN = /[*:{}+?()]/;
 
 const EMPTY: string[] = [];
+
+// Routes with more literal path segments are more specific. For ties, routes
+// with wildcards come last and literal segments are compared from left to
+// right. This keeps catch-all routes such as `/:path*` as fallbacks.
+interface RouteSpecificity {
+  staticSegments: number;
+  wildcards: number;
+  segments: number[];
+}
+
+function getRouteSpecificity(pattern: string): RouteSpecificity {
+  const segments: string[] = [];
+  let start = 0;
+  let depth = 0;
+
+  for (let i = 0; i < pattern.length; i++) {
+    const char = pattern[i];
+    if (char === "{" || char === "(") depth++;
+    else if (char === "}" || char === ")") depth--;
+    else if (char === "/" && depth === 0) {
+      if (i > start) segments.push(pattern.slice(start, i));
+      start = i + 1;
+    }
+  }
+  if (start < pattern.length) segments.push(pattern.slice(start));
+
+  let staticSegments = 0;
+  let wildcards = 0;
+  const scores: number[] = [];
+
+  for (let i = 0; i < segments.length; i++) {
+    const segment = segments[i];
+    if (
+      segment !== "" && !/[*:{}+?()]/.test(segment)
+    ) {
+      staticSegments++;
+      scores.push(4);
+    } else if (segment === "*" || /\*$/.test(segment)) {
+      wildcards++;
+      scores.push(0);
+    } else if (/\+$/.test(segment)) {
+      wildcards++;
+      scores.push(1);
+    } else if (segment.includes("?")) {
+      scores.push(1);
+    } else if (
+      segment.startsWith(":") &&
+      !/[/\-._~!$&'()+,;=@]/.test(segment.slice(1))
+    ) {
+      scores.push(2);
+    } else {
+      scores.push(3);
+    }
+  }
+
+  return { staticSegments, wildcards, segments: scores };
+}
+
+function compareDynamicRoutes<T>(
+  a: DynamicRouteDef<T>,
+  b: DynamicRouteDef<T>,
+): number {
+  const specA = a.specificity;
+  const specB = b.specificity;
+
+  if (specA.staticSegments !== specB.staticSegments) {
+    return specB.staticSegments - specA.staticSegments;
+  }
+
+  if (specA.wildcards !== specB.wildcards) {
+    return specA.wildcards - specB.wildcards;
+  }
+
+  const minLen = Math.min(specA.segments.length, specB.segments.length);
+  for (let i = 0; i < minLen; i++) {
+    const scoreA = specA.segments[i];
+    const scoreB = specB.segments[i];
+    if (scoreA !== scoreB) return scoreB - scoreA;
+  }
+
+  return specA.segments.length - specB.segments.length;
+}
 
 export class UrlPatternRouter<T> implements Router<T> {
   #statics = new Map<string, StaticRouteDef<T>>();
@@ -63,7 +149,16 @@ export class UrlPatternRouter<T> implements Router<T> {
   getAllowedMethods(pattern: string): string[] {
     const allowed = this.#allowed.get(pattern);
     if (allowed === undefined) return EMPTY;
-    return Array.from(allowed);
+
+    const methods = Array.from(allowed);
+    if (allowed.has("GET") && !allowed.has("HEAD")) {
+      methods.push("HEAD");
+    }
+    if (!allowed.has("OPTIONS")) {
+      methods.push("OPTIONS");
+    }
+
+    return methods;
   }
 
   add(
@@ -83,21 +178,31 @@ export class UrlPatternRouter<T> implements Router<T> {
     if (IS_PATTERN.test(pathname)) {
       let def = this.#dynamics.get(pathname);
       if (def === undefined) {
+        const pattern = new URLPattern({ pathname });
         def = {
-          pattern: new URLPattern({ pathname }),
+          pattern,
           byMethod: newByMethod(),
+          notAllowed: null,
+          specificity: getRouteSpecificity(pattern.pathname),
         };
         this.#dynamics.set(pathname, def);
         this.#dynamicArr.push(def);
+        this.#dynamicArr.sort(compareDynamicRoutes);
       }
 
       byMethod = def.byMethod;
+
+      const normalized = def.pattern.pathname;
+      if (normalized !== pathname && !this.#allowed.has(normalized)) {
+        this.#allowed.set(normalized, allowed);
+      }
     } else {
       let def = this.#statics.get(pathname);
       if (def === undefined) {
         def = {
           pattern: pathname,
           byMethod: newByMethod(),
+          notAllowed: null,
         };
         this.#statics.set(pathname, def);
       }
@@ -107,6 +212,19 @@ export class UrlPatternRouter<T> implements Router<T> {
 
     if (byMethod[method] === null) {
       byMethod[method] = item;
+    }
+  }
+
+  addNotAllowed(pathname: string, item: T) {
+    let def: StaticRouteDef<T> | DynamicRouteDef<T> | undefined;
+    if (IS_PATTERN.test(pathname)) {
+      def = this.#dynamics.get(pathname) ??
+        this.#dynamicArr.find((route) => route.pattern.pathname === pathname);
+    } else {
+      def = this.#statics.get(pathname);
+    }
+    if (def !== undefined) {
+      def.notAllowed = item;
     }
   }
 
@@ -150,6 +268,8 @@ export class UrlPatternRouter<T> implements Router<T> {
       if (item !== null) {
         result.methodMatch = true;
         result.item = item;
+      } else {
+        result.item = staticMatch.notAllowed;
       }
 
       return result;
@@ -176,6 +296,8 @@ export class UrlPatternRouter<T> implements Router<T> {
         for (const [key, value] of Object.entries(match.pathname.groups)) {
           result.params[key] = value === undefined ? "" : decodeURI(value);
         }
+      } else {
+        result.item = route.notAllowed;
       }
 
       break;

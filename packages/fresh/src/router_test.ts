@@ -287,6 +287,78 @@ Deno.test("UrlPatternRouter - duplicate registration different methods", () => {
   expect(postRes.item).toBe(postHandler);
 });
 
+Deno.test("UrlPatternRouter - dynamic routes are sorted by specificity", () => {
+  const fallback = () => "fallback";
+  const specific = () => "specific";
+
+  const first = new UrlPatternRouter<() => string>();
+  first.add("GET", "/:path*", fallback);
+  first.add("GET", "/api/:id", specific);
+
+  const second = new UrlPatternRouter<() => string>();
+  second.add("GET", "/api/:id", specific);
+  second.add("GET", "/:path*", fallback);
+
+  for (const router of [first, second]) {
+    let res = router.match("GET", new URL("/api/123", "http://x"));
+    expect(res.pattern).toEqual("/api/:id");
+    expect(res.item).toBe(specific);
+    expect(res.params).toEqual({ id: "123" });
+
+    res = router.match("GET", new URL("/other/path", "http://x"));
+    expect(res.pattern).toEqual("/:path*");
+    expect(res.item).toBe(fallback);
+  }
+});
+
+Deno.test("UrlPatternRouter - wildcard routes stay last", () => {
+  const router = new UrlPatternRouter<() => string>();
+  const wildcard = () => "wildcard";
+  const dynamic = () => "dynamic";
+
+  router.add("GET", "/api/:rest*", wildcard);
+  router.add("GET", "/:first/:second", dynamic);
+
+  const res = router.match("GET", new URL("/api/123", "http://x"));
+  expect(res.pattern).toEqual("/api/:rest*");
+  expect(res.item).toBe(wildcard);
+});
+
+Deno.test("UrlPatternRouter - shorter route wins over optional suffix", () => {
+  const router = new UrlPatternRouter<() => string>();
+  const optional = () => "optional";
+  const exact = () => "exact";
+
+  router.add("GET", "/foo/:id/:extra?", optional);
+  router.add("GET", "/foo/:id", exact);
+
+  const res = router.match("GET", new URL("/foo/123", "http://x"));
+  expect(res.pattern).toEqual("/foo/:id");
+  expect(res.item).toBe(exact);
+});
+
+Deno.test("UrlPatternRouter - allowed methods include HEAD and OPTIONS", () => {
+  const router = new UrlPatternRouter();
+  router.add("GET", "/foo", () => {});
+
+  expect(router.getAllowedMethods("/foo")).toEqual([
+    "GET",
+    "HEAD",
+    "OPTIONS",
+  ]);
+});
+
+Deno.test("UrlPatternRouter - allowed methods for normalized pattern", () => {
+  const router = new UrlPatternRouter();
+  router.add("GET", "/foo{/:id}?", () => {});
+
+  expect(router.getAllowedMethods("/foo/:id?")).toEqual([
+    "GET",
+    "HEAD",
+    "OPTIONS",
+  ]);
+});
+
 Deno.test("UrlPatternRouter - non-standard method on static route", () => {
   const router = new UrlPatternRouter();
   const A = () => {};

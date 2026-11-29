@@ -281,6 +281,10 @@ function applyCommandsInner<State>(
           cmd.includeLastSegment,
         );
         const fns = segmentToMiddlewares(segment);
+        const notAllowed = compileMiddlewares(
+          segmentToMiddlewares(segment),
+          onError,
+        );
 
         if (isLazy(route)) {
           const routePath = mergePath(
@@ -313,6 +317,8 @@ function applyCommandsInner<State>(
               router.add(method, routePath, compiled);
             }
           }
+
+          router.addNotAllowed(routePath, notAllowed);
         } else {
           fns.push((ctx) => renderRoute(ctx, route));
 
@@ -336,6 +342,8 @@ function applyCommandsInner<State>(
               router.add(method as Method, routePath, compiled);
             }
           }
+
+          router.addNotAllowed(routePath, notAllowed);
         }
         break;
       }
@@ -345,6 +353,10 @@ function applyCommandsInner<State>(
           root,
           pattern,
           cmd.includeLastSegment,
+        );
+        const notAllowed = compileMiddlewares(
+          segmentToMiddlewares(segment),
+          onError,
         );
         const result = segmentToMiddlewares(segment);
 
@@ -363,6 +375,7 @@ function applyCommandsInner<State>(
         } else {
           router.add(method, resPath, compiled);
         }
+        router.addNotAllowed(resPath, notAllowed);
 
         break;
       }

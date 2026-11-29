@@ -449,7 +449,7 @@ export class App<State> {
 
       let next: () => Promise<Response>;
 
-      if (pattern === null || !methodMatch) {
+      if (pattern === null) {
         handler = rootHandler;
       }
 
@@ -475,23 +475,40 @@ export class App<State> {
         buildCache!,
       );
 
+      let result: Response;
       try {
-        const result = await (handler !== null ? handler(ctx) : next());
+        result = await (handler !== null ? handler(ctx) : next());
         if (!(result instanceof Response)) {
           throw new Error(
             `Expected a "Response" instance to be returned, but got: ${result}`,
           );
         }
-
-        if (method === "HEAD") {
-          return new Response(null, result);
-        }
-
-        return result;
       } catch (err) {
         ctx.error = err;
-        return await DEFAULT_ERROR_HANDLER(ctx);
+        result = await DEFAULT_ERROR_HANDLER(ctx);
       }
+
+      if (
+        matched.pattern !== null && !methodMatch &&
+        result.status === 405 && !result.headers.has("Allow")
+      ) {
+        const headers = new Headers(result.headers);
+        headers.set(
+          "Allow",
+          router.getAllowedMethods(matched.pattern).join(", "),
+        );
+        result = new Response(result.body, {
+          status: result.status,
+          statusText: result.statusText,
+          headers,
+        });
+      }
+
+      if (method === "HEAD") {
+        return new Response(null, result);
+      }
+
+      return result;
     };
   }
 

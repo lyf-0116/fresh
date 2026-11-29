@@ -39,17 +39,20 @@ Routes are matched in the following order:
 
 1. **Static routes** (exact path match like `/about`) are checked first and
    always take precedence.
-2. **Dynamic routes** (patterns like `/posts/:id`) are checked in the order they
-   were registered. The first matching route wins.
+2. **Dynamic routes** (patterns like `/posts/:id`) are ordered by specificity.
+   Routes with more literal segments are checked first, and wildcard routes such
+   as `/posts/:path*` are checked last. Registration order only breaks ties
+   between equally specific routes.
 
-This means the registration order matters for dynamic routes:
+This means a catch-all fallback can be registered before more specific routes
+without swallowing them:
 
 ```ts main.ts
 const app = new App()
-  // This is checked first since it's registered first
+  // Registered first, but still checked last because it is a wildcard
+  .get("/:path*", (ctx) => new Response(`Fallback: ${ctx.url.pathname}`))
+  // More specific, so this handles "/posts/featured"
   .get("/posts/featured", () => new Response("Featured posts"))
-  // This is checked second - won't match "/posts/featured" because it's
-  // already handled above
   .get("/posts/:id", (ctx) => new Response(`Post: ${ctx.params.id}`));
 ```
 
@@ -66,8 +69,10 @@ app.all("/api/health", () => new Response("ok"));
 ```
 
 If a route is registered for `GET` but receives a `POST` request, Fresh returns
-a `405 Method Not Allowed` response. `HEAD` requests automatically fall back to
-the `GET` handler if no dedicated `HEAD` handler is defined.
+a `405 Method Not Allowed` response with an `Allow` header listing the supported
+methods. `HEAD` requests automatically fall back to the `GET` handler if no
+dedicated `HEAD` handler is defined, and `OPTIONS` requests are answered
+automatically unless a dedicated `OPTIONS` handler exists.
 
 ## File-based route handlers
 

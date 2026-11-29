@@ -217,6 +217,73 @@ Deno.test("App - wrong method match", async () => {
   expect(await res.text()).toEqual("ok");
 });
 
+Deno.test("App - 405 includes Allow", async () => {
+  const app = new App()
+    .get("/foo", () => new Response("ok"));
+
+  const server = new FakeServer(app.handler());
+
+  let res = await server.post("/foo");
+  expect(res.status).toEqual(405);
+  expect(res.headers.get("Allow")).toEqual("GET, HEAD, OPTIONS");
+  expect(await res.text()).toEqual("Method Not Allowed");
+
+  res = await server.options("/foo");
+  expect(res.status).toEqual(204);
+  expect(res.headers.get("Allow")).toEqual("GET, HEAD, OPTIONS");
+});
+
+Deno.test("App - 405 runs scoped middleware", async () => {
+  let count = 0;
+  const app = new App()
+    .use("/api", (ctx) => {
+      count++;
+      return ctx.next();
+    })
+    .get("/api/:id", () => new Response("ok"));
+
+  const server = new FakeServer(app.handler());
+
+  const res = await server.post("/api/123");
+  expect(res.status).toEqual(405);
+  expect(res.headers.get("Allow")).toEqual("GET, HEAD, OPTIONS");
+  expect(count).toEqual(1);
+});
+
+Deno.test("App - specific dynamic route wins regardless of order", async () => {
+  for (const fallbackFirst of [true, false]) {
+    let count = 0;
+    const app = new App()
+      .use("/api", (ctx) => {
+        count++;
+        return ctx.next();
+      });
+    if (fallbackFirst) {
+      app.get("/:path*", () => new Response("fallback"));
+    }
+    app.get("/api/:id", (ctx) => new Response(`api:${ctx.params.id}`));
+    if (!fallbackFirst) {
+      app.get("/:path*", () => new Response("fallback"));
+    }
+
+    const server = new FakeServer(app.handler());
+
+    let res = await server.get("/api/123");
+    expect(await res.text()).toEqual("api:123");
+    expect(count).toEqual(1);
+
+    res = await server.get("/other/path");
+    expect(await res.text()).toEqual("fallback");
+    expect(count).toEqual(1);
+
+    count = 0;
+    res = await server.post("/api/123");
+    expect(res.status).toEqual(405);
+    expect(res.headers.get("Allow")).toEqual("GET, HEAD, OPTIONS");
+    expect(count).toEqual(1);
+  }
+});
+
 Deno.test("App - non-standard method does not crash handler", async () => {
   // Regression test for https://github.com/denoland/fresh/issues/3804
   // WebDAV scanners (and other clients) routinely send verbs outside the
