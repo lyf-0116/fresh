@@ -1,4 +1,4 @@
-import { App, staticFiles } from "fresh";
+import { App, HttpError, staticFiles } from "fresh";
 import { Partial } from "fresh/runtime";
 import {
   ALL_ISLAND_DIR,
@@ -3585,6 +3585,217 @@ Deno.test({
 
       const url = await page.evaluate(() => window.location.href);
       expect(url).not.toContain("fresh-partial");
+    });
+  },
+});
+
+Deno.test({
+  name: "partials - rapid clicks keep the newest response and URL",
+  fn: async () => {
+    const app = testApp()
+      .get("/slow", (ctx) => {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(
+              ctx.render(
+                <Doc>
+                  <Partial name="foo">
+                    <p class="slow">slow page</p>
+                  </Partial>
+                </Doc>,
+              ),
+            );
+          }, 300);
+        });
+      })
+      .get("/fast", (ctx) => {
+        return new Promise((resolve) => {
+          setTimeout(() => {
+            resolve(
+              ctx.render(
+                <Doc>
+                  <Partial name="foo">
+                    <p class="fast">fast page</p>
+                  </Partial>
+                </Doc>,
+              ),
+            );
+          }, 50);
+        });
+      })
+      .get("/", (ctx) => {
+        return ctx.render(
+          <Doc>
+            <div f-client-nav>
+              <a href="/slow" class="slow-link">slow</a>
+              <a href="/fast" class="fast-link">fast</a>
+              <Partial name="foo">
+                <p class="init">home</p>
+              </Partial>
+            </div>
+          </Doc>,
+        );
+      });
+
+    await withBrowserApp(app, async (page, address) => {
+      await page.goto(address, { waitUntil: "load" });
+      await page.locator(".init").wait();
+
+      // Click the slow link first and the fast link before either
+      // response arrives. The stale slow response must not win.
+      await page.locator(".slow-link").click();
+      await page.locator(".fast-link").click();
+
+      await waitForText(page, ".fast", "fast page");
+
+      await waitFor(async () => {
+        const pathname = await page.evaluate(() => location.pathname);
+        return pathname === "/fast";
+      });
+
+      // Give the aborted slow response time to resolve anyway.
+      await new Promise((resolve) => setTimeout(resolve, 400));
+
+      const slowCount = await page.evaluate(() =>
+        document.querySelectorAll(".slow").length
+      );
+      expect(slowCount).toEqual(0);
+      expect(await page.evaluate(() => location.pathname)).toEqual("/fast");
+
+      // Only the successful fast navigation added a history entry.
+      await page.evaluate(() => window.history.go(-1));
+      await page.locator(".init").wait();
+      expect(await page.evaluate(() => location.pathname)).toEqual("/");
+    });
+  },
+});
+
+Deno.test({
+  name: "partials - failed navigation does not change URL or history",
+  fn: async () => {
+    const app = testApp()
+      .get("/broken", () => {
+        throw new HttpError(500);
+      })
+      .get("/", (ctx) => {
+        return ctx.render(
+          <Doc>
+            <div f-client-nav>
+              <a href="/broken" class="nav">broken</a>
+              <Partial name="foo">
+                <p class="init">home</p>
+              </Partial>
+            </div>
+          </Doc>,
+        );
+      });
+
+    await withBrowserApp(app, async (page, address) => {
+      const logs: string[] = [];
+      page.addEventListener("pageerror", (msg) =>
+        logs.push(String(msg.detail))
+      );
+
+      await page.goto(address, { waitUntil: "load" });
+      await page.locator(".init").wait();
+
+      await page.locator(".nav").click();
+
+      await waitFor(() => logs.length > 0);
+      expect(logs[0]).toMatch(/Unable to process partial response/);
+
+      expect(await page.evaluate(() => location.pathname)).toEqual("/");
+      const initCount = await page.evaluate(() =>
+        document.querySelectorAll(".init").length
+      );
+      expect(initCount).toEqual(1);
+
+      // No history entry was pushed: there is no Fresh entry to go
+      // back to, so the page stays on "/".
+      await page.evaluate(() => window.history.go(-1));
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(await page.evaluate(() => location.pathname)).toEqual("/");
+    });
+  },
+});
+
+Deno.test({
+  name: "partials - unmounted partial instances are unregistered",
+  fn: async () => {
+    const app = testApp()
+      .get("/replace", (ctx) => {
+        return ctx.render(
+          <Doc>
+            <div f-client-nav>
+              <Partial name="survivor">
+                <p class="survivor">survivor</p>
+              </Partial>
+            </div>
+          </Doc>,
+        );
+      })
+      .get("/", (ctx) => {
+        return ctx.render(
+          <Doc>
+            <div f-client-nav>
+              <a href="/replace" class="nav">replace</a>
+              <Partial name="survivor">
+                <p class="survivor-init">survivor init</p>
+              </Partial>
+              <Partial name="doomed">
+                <p class="doomed">doomed</p>
+              </Partial>
+            </div>
+          </Doc>,
+        );
+      })
+      .get("/append", (ctx) => {
+        return ctx.render(
+          <Doc>
+            <Partial name="doomed" mode="append">
+              <p class="doomed-append">late append</p>
+            </Partial>
+          </Doc>,
+        );
+      });
+
+    await withBrowserApp(app, async (page, address) => {
+      const logs: string[] = [];
+      page.addEventListener("console", (msg) => logs.push(msg.detail.text));
+
+      await page.goto(address, { waitUntil: "load" });
+      await page.locator(".doomed").wait();
+
+      // The response drops the "doomed" partial entirely, unmounting it.
+      await page.locator(".nav").click();
+      await page.locator(".survivor").wait();
+      const doomedCount = await page.evaluate(() =>
+        document.querySelectorAll(".doomed").length
+      );
+      expect(doomedCount).toEqual(0);
+
+      // A late append targeting the removed partial must warn instead of
+      // writing into the detached, unregistered instance. Use a temporary
+      // f-partial button, which goes through the same apply path without
+      // touching the history stack.
+      await page.evaluate(() => {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.setAttribute("f-partial", "/append");
+        document.querySelector("div[f-client-nav]")!.appendChild(button);
+        button.click();
+      });
+
+      await waitFor(() =>
+        logs.some((line) => /Partial "doomed" not found/.test(line))
+      );
+      const appendCount = await page.evaluate(() =>
+        document.querySelectorAll(".doomed-append").length
+      );
+      expect(appendCount).toEqual(0);
+      await page.evaluate(() =>
+        document.querySelector("button[f-partial]")?.remove()
+      );
     });
   },
 });

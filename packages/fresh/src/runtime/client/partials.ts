@@ -15,6 +15,7 @@ import {
   type DeserializedProps,
   domToVNode,
   ISLAND_REGISTRY,
+  isPartialMounted,
   Marker,
   maybeHideMarker,
   PartialComp,
@@ -27,6 +28,41 @@ import { INTERNAL_PREFIX, PARTIAL_SEARCH_PARAM } from "../../constants.ts";
 export const PARTIAL_ATTR = "f-partial";
 
 class NoPartialsError extends Error {}
+
+/**
+ * Thrown when a partial response belongs to a navigation that has been
+ * superseded by a newer one. It is always swallowed because the newest
+ * navigation owns the URL and the DOM.
+ */
+class NavigationAbortedError extends Error {}
+
+interface ActiveNavigation {
+  generation: number;
+  controller: AbortController;
+}
+
+// Monotonic generation counter for navigations that own the URL.
+// Plain partial button clicks never participate: append/prepend
+// accumulations triggered from them must stay free of race handling.
+let navGeneration = 0;
+let activeNavigation: ActiveNavigation | null = null;
+
+function beginNavigation(): ActiveNavigation {
+  const generation = ++navGeneration;
+  const previous = activeNavigation;
+  activeNavigation = { generation, controller: new AbortController() };
+  // Cancel the previous in-flight request so a slow response cannot
+  // overwrite the newest navigation. A POST may have already performed
+  // server-side side effects before the abort arrives and those cannot be
+  // replayed or rolled back, so the generation check additionally discards
+  // any response that still resolves instead of applying its fragments.
+  previous?.controller.abort();
+  return activeNavigation;
+}
+
+function isStale(navigation: ActiveNavigation): boolean {
+  return activeNavigation?.generation !== navigation.generation;
+}
 
 // Fresh partials history updates set the fClientNav flag
 // and prevent reloads in the popstate handler when
@@ -83,7 +119,7 @@ if (!history.state) {
   history.replaceState(state, document.title);
 }
 
-function maybePushHistory(nextUrl: URL) {
+function pushHistory(nextUrl: URL) {
   // Only add history entry when URL is new. Still apply
   // the partials because sometimes users click a link to
   // "refresh" the current page.
@@ -159,18 +195,36 @@ document.addEventListener("click", async (e) => {
       e.preventDefault();
 
       const nextUrl = new URL(el.href);
+      const navigation = beginNavigation();
       try {
-        maybePushHistory(nextUrl);
-
         const partialUrl = new URL(
           partial ? partial : nextUrl.href,
           location.href,
         );
+        let finalUrl: URL | null = null;
         await withViewTransition(async () => {
-          await fetchPartials(nextUrl, partialUrl, true);
+          finalUrl = await fetchPartials(
+            nextUrl,
+            partialUrl,
+            true,
+            {},
+            navigation,
+          );
+          // History and link state are committed only after the DOM was
+          // updated successfully, so a failed request can never leave
+          // the URL ahead of the rendered content.
+          if (finalUrl !== null) {
+            pushHistory(finalUrl);
+          }
           updateLinks(nextUrl);
         });
-        scrollTo({ left: 0, top: 0, behavior: "instant" });
+        if (finalUrl !== null) {
+          scrollTo({ left: 0, top: 0, behavior: "instant" });
+        }
+      } catch (err) {
+        if (!(err instanceof NavigationAbortedError)) {
+          throw err;
+        }
       } finally {
         if (indicator !== undefined) {
           indicator.value = false;
@@ -191,7 +245,7 @@ document.addEventListener("click", async (e) => {
         partial,
         location.href,
       );
-      await fetchPartials(partialUrl, partialUrl, false);
+      await fetchPartials(partialUrl, partialUrl, false, {});
     }
   }
 });
@@ -227,9 +281,10 @@ addEventListener("popstate", async (e) => {
   }
 
   const url = new URL(location.href, location.origin);
+  const navigation = beginNavigation();
   try {
     await withViewTransition(async () => {
-      await fetchPartials(url, url, true);
+      await fetchPartials(url, url, true, {}, navigation);
       updateLinks(url);
     });
     scrollTo({
@@ -238,6 +293,11 @@ addEventListener("popstate", async (e) => {
       behavior: "instant",
     });
   } catch (err) {
+    // A newer navigation superseded this popstate. It owns history
+    // and the DOM now, so there is nothing to roll back.
+    if (err instanceof NavigationAbortedError) {
+      return;
+    }
     // If the response didn't contain a partial, then we can only
     // do a reload.
     if (err instanceof NoPartialsError) {
@@ -309,10 +369,21 @@ document.addEventListener("submit", async (e) => {
         init = { body: new FormData(el, e.submitter), method: lowerMethod };
       }
 
+      const navigation = beginNavigation();
       try {
         await withViewTransition(async () => {
-          await fetchPartials(actionUrl, partialUrl, true, init);
+          await fetchPartials(
+            actionUrl,
+            partialUrl,
+            true,
+            init,
+            navigation,
+          );
         });
+      } catch (err) {
+        if (!(err instanceof NavigationAbortedError)) {
+          throw err;
+        }
       } finally {
         if (indicator !== undefined) {
           indicator.value = false;
@@ -355,11 +426,29 @@ async function fetchPartials(
   partialUrl: URL,
   shouldNavigate: boolean,
   init: RequestInit = {},
-) {
+  navigation?: ActiveNavigation,
+): Promise<URL | null> {
   init.redirect = "follow";
+  if (navigation !== undefined) {
+    init.signal = navigation.controller.signal;
+  }
   partialUrl = new URL(partialUrl);
   partialUrl.searchParams.set(PARTIAL_SEARCH_PARAM, "true");
-  const res = await fetch(partialUrl, init);
+  let res: Response;
+  try {
+    res = await fetch(partialUrl, init);
+  } catch (err) {
+    if (
+      navigation !== undefined && isStale(navigation) &&
+      err instanceof DOMException && err.name === "AbortError"
+    ) {
+      throw new NavigationAbortedError("Partial navigation was superseded.");
+    }
+    throw err;
+  }
+  if (navigation !== undefined && isStale(navigation)) {
+    throw new NavigationAbortedError("Partial navigation was superseded.");
+  }
 
   if (res.redirected) {
     const nextUrl = new URL(res.url);
@@ -370,20 +459,33 @@ async function fetchPartials(
   actualUrl.searchParams.delete(PARTIAL_SEARCH_PARAM);
 
   try {
-    await applyPartials(res);
+    await applyPartials(res, navigation);
   } catch (err) {
+    if (err instanceof NavigationAbortedError) {
+      throw err;
+    }
+    // The body stream may reject (e.g. AbortError while reading) after a
+    // newer navigation already took over. Whatever the underlying error
+    // is, a stale response must never surface to the caller.
+    if (navigation !== undefined && isStale(navigation)) {
+      throw new NavigationAbortedError("Partial navigation was superseded.");
+    }
     // When a redirect leads to a page without partials, fall back
     // to a full page navigation instead of silently failing.
     if (err instanceof NoPartialsError && res.redirected) {
       location.href = actualUrl.href;
-      return;
+      return null;
     }
     throw err;
   }
 
-  if (shouldNavigate) {
+  if (
+    shouldNavigate &&
+    (navigation === undefined || !isStale(navigation))
+  ) {
     maybeReplaceHistory(actualUrl);
   }
+  return actualUrl;
 }
 
 interface PartialReviveCtx {
@@ -393,10 +495,16 @@ interface PartialReviveCtx {
 /**
  * Apply partials from a HTML response
  */
-export async function applyPartials(res: Response): Promise<void> {
+export async function applyPartials(
+  res: Response,
+  navigation?: ActiveNavigation,
+): Promise<void> {
   const contentType = res.headers.get("Content-Type");
   if (contentType !== "text/html; charset=utf-8") {
     throw new Error(`Unable to process partial response.`);
+  }
+  if (navigation !== undefined && isStale(navigation)) {
+    throw new NavigationAbortedError("Partial navigation was superseded.");
   }
 
   const id = res.headers.get("X-Fresh-Id");
@@ -411,6 +519,12 @@ export async function applyPartials(res: Response): Promise<void> {
     const promises: Promise<void>[] = [];
 
     allProps = parse<DeserializedProps>(json.props, CUSTOM_PARSER);
+
+    // A newer navigation may have started while the body was streaming.
+    // Drop the stale response before paying for island chunks.
+    if (navigation !== undefined && isStale(navigation)) {
+      throw new NavigationAbortedError("Partial navigation was superseded.");
+    }
 
     for (let i = 0; i < json.islands.length; i++) {
       const island = json.islands[i];
@@ -427,6 +541,12 @@ export async function applyPartials(res: Response): Promise<void> {
   const ctx: PartialReviveCtx = {
     foundPartials: 0,
   };
+
+  // Last checkpoint before mutating the live document: head merging and
+  // partial revival below touch the DOM and ACTIVE_PARTIALS directly.
+  if (navigation !== undefined && isStale(navigation)) {
+    throw new NavigationAbortedError("Partial navigation was superseded.");
+  }
 
   if (doc.title) {
     document.title = doc.title;
@@ -589,7 +709,7 @@ function revivePartials(
         );
 
         const instance = ACTIVE_PARTIALS.get(partialName);
-        if (instance === undefined) {
+        if (instance === undefined || !isPartialMounted(instance)) {
           // deno-lint-ignore no-console
           console.warn(`Partial "${partialName}" not found. Skipping...`);
           // Partial doesn't exist on the current page
@@ -598,7 +718,7 @@ function revivePartials(
             instance.props.children = root.props.children;
           } else if (partialMode === PartialMode.Append) {
             const active = ACTIVE_PARTIALS.get(partialName);
-            if (active !== undefined) {
+            if (active !== undefined && isPartialMounted(active)) {
               copyOldChildren(instance.props, active.props.children);
 
               (instance.props.children as ComponentChildren[]).push(
@@ -609,7 +729,7 @@ function revivePartials(
             }
           } else if (partialMode === PartialMode.Prepend) {
             const active = ACTIVE_PARTIALS.get(partialName);
-            if (active !== undefined) {
+            if (active !== undefined && isPartialMounted(active)) {
               copyOldChildren(instance.props, active.props.children);
 
               (instance.props.children as ComponentChildren[]).unshift(

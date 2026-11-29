@@ -64,11 +64,30 @@ export class PartialComp extends Component<
     ACTIVE_PARTIALS.set(this.props.name, this);
   }
 
+  override componentWillUnmount() {
+    // Only remove ourselves: a replacement render may have already
+    // registered a new instance under the same name.
+    if (ACTIVE_PARTIALS.get(this.props.name) === this) {
+      ACTIVE_PARTIALS.delete(this.props.name);
+    }
+  }
+
   render() {
     return this.props.children;
   }
 }
 PartialComp.displayName = "Partial";
+
+/**
+ * Whether the partial instance still renders into the live document.
+ * Append/prepend responses must never target instances that have been
+ * unmounted by a previous navigation, otherwise their fragments would be
+ * written into a detached tree that is never displayed.
+ */
+export function isPartialMounted(instance: PartialComp): boolean {
+  const base = instance.base;
+  return base !== null && base !== undefined && base.isConnected;
+}
 
 export function revive(
   props: Record<string, unknown>,
@@ -454,7 +473,7 @@ export function domToVNode(
 
           if (mode === PartialMode.Append) {
             const active = ACTIVE_PARTIALS.get(name);
-            if (active !== undefined) {
+            if (active !== undefined && isPartialMounted(active)) {
               copyOldChildren(vnode.props, active.props.children);
               const wrapper = h(Fragment, null);
               addVNodeChild(vnode, wrapper);
@@ -462,7 +481,7 @@ export function domToVNode(
             }
           } else if (mode === PartialMode.Prepend) {
             const active = ACTIVE_PARTIALS.get(name);
-            if (active !== undefined) {
+            if (active !== undefined && isPartialMounted(active)) {
               copyOldChildren(vnode.props, active.props.children);
               const wrapper = h(Fragment, null);
               if (!vnode.props.children) {
