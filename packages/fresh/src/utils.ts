@@ -51,7 +51,10 @@ export function escapeScript(
 }
 
 export class UniqueNamer {
-  #seen = new Map<string, number>();
+  // Every name ever handed out, including suffixed variants. Reserved so
+  // that a later literal request for the same name cannot collide with an
+  // already emitted one.
+  #taken = new Set<string>();
 
   getUniqueName(name: string): string {
     // These names are only internal, so we can convert everything to
@@ -63,15 +66,27 @@ export class UniqueNamer {
       name = "_" + name;
     }
 
-    const count = this.#seen.get(name);
-    if (count === undefined) {
-      this.#seen.set(name, 1);
-    } else {
-      this.#seen.set(name, count + 1);
-      name = `${name}_${count}`;
+    if (!this.#taken.has(name)) {
+      this.#taken.add(name);
+      return name;
     }
 
-    return name;
+    // Already handed out: append or bump a numeric suffix until a free
+    // name is found. A trailing `_N` in the requested name counts as the
+    // starting suffix, so a literal `Counter_1` colliding with an emitted
+    // `Counter_1` continues at `Counter_2`.
+    const match = name.match(/^(.*)_(\d+)$/);
+    const base = match === null ? name : match[1];
+    let count = match === null ? 1 : Number(match[2]) + 1;
+
+    let candidate = `${base}_${count}`;
+    while (this.#taken.has(candidate)) {
+      count++;
+      candidate = `${base}_${count}`;
+    }
+
+    this.#taken.add(candidate);
+    return candidate;
   }
 }
 

@@ -104,6 +104,10 @@ export class ProdBuildCache<State> implements BuildCache<State> {
 
 export class IslandPreparer {
   #namer = new UniqueNamer();
+  // Assigned island names keyed by module + export name. Re-preparing the
+  // same island (e.g. on a dev rebuild) reuses its name instead of
+  // allocating a new one, so names stay stable across flushes.
+  #assigned = new Map<string, string>();
 
   prepare(
     registry: ServerIslandRegistry,
@@ -115,8 +119,13 @@ export class IslandPreparer {
     for (const [name, value] of Object.entries(mod)) {
       if (typeof value !== "function") continue;
 
-      const islandName = name === "default" ? modName : name;
-      const uniqueName = this.#namer.getUniqueName(islandName);
+      const key = `${modName}:${name}`;
+      let uniqueName = this.#assigned.get(key);
+      if (uniqueName === undefined) {
+        const islandName = name === "default" ? modName : name;
+        uniqueName = this.#namer.getUniqueName(islandName);
+        this.#assigned.set(key, uniqueName);
+      }
 
       const fn = value as AnyComponent;
       registry.set(fn, {

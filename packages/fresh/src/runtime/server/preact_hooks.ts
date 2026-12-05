@@ -705,6 +705,19 @@ function FreshRuntimeScript() {
 
   const islandArr = Array.from(islands);
 
+  // Island names are used as keys in the client boot object literal, so a
+  // duplicate would silently overwrite one island with another and the
+  // client would hydrate the wrong component. Fail loudly instead.
+  const seenIslandNames = new Set<string>();
+  for (const island of islandArr) {
+    if (seenIslandNames.has(island.name)) {
+      throw new Error(
+        `Duplicate island name "${island.name}" (export "${island.exportName}" from ${island.file}). Island names must be unique.`,
+      );
+    }
+    seenIslandNames.add(island.name);
+  }
+
   // Partial responses only embed __FRSH_STATE__ JSON for the swapped fragment.
   // We do not gate on needsClientRuntime: the parent full-document response is
   // responsible for loading the client boot when islands or client nav require it.

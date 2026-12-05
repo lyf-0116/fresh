@@ -24,6 +24,12 @@ export function toPosix(p: string): string {
   return p.replaceAll(WINDOWS_SEPARATOR, "/");
 }
 
+/** Deterministic code point comparison, unlike `localeCompare` which
+ *  depends on the runtime locale. */
+function compareByCodePoint(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export interface MemoryFile {
   hash: string | null;
   contentType: string;
@@ -67,6 +73,9 @@ export class MemoryBuildCache<State> implements DevBuildCache<State> {
   islandModNameToChunk = new Map<string, IslandModChunk>();
   #fsRoutes: FsRoute<State>;
   #commands: Command<State>[] = [];
+  // Kept across flushes so that island names stay stable: re-preparing an
+  // unchanged island reuses its previously assigned name.
+  #islandPreparer = new IslandPreparer();
   root: string;
   islandRegistry: ServerIslandRegistry = new Map();
   clientEntry: string;
@@ -205,23 +214,32 @@ export class MemoryBuildCache<State> implements DevBuildCache<State> {
   }
 
   async flush(): Promise<void> {
-    const preparer = new IslandPreparer();
-
-    // Load islands
-    await Promise.all(
-      Array.from(this.islandModNameToChunk.entries()).map(
-        async ([name, chunk]) => {
-          const fileUrl = maybeToFileUrl(chunk.server);
-          const mod = await import(fileUrl);
-
-          if (chunk.browser === null) {
-            throw new Error(`Unexpected missing browser chunk`);
-          }
-
-          preparer.prepare(this.islandRegistry, mod, chunk.browser, name, []);
-        },
-      ),
+    // Load islands. Imports run in parallel, but names must be assigned in
+    // a deterministic order — sorted by module path — otherwise the
+    // assigned names depend on import completion order and can change
+    // between flushes.
+    const entries = Array.from(this.islandModNameToChunk.entries()).sort(
+      (a, b) => compareByCodePoint(a[1].server, b[1].server),
     );
+
+    const mods = await Promise.all(
+      entries.map(([, chunk]) => import(maybeToFileUrl(chunk.server))),
+    );
+
+    for (let i = 0; i < entries.length; i++) {
+      const [name, chunk] = entries[i];
+      if (chunk.browser === null) {
+        throw new Error(`Unexpected missing browser chunk`);
+      }
+
+      this.#islandPreparer.prepare(
+        this.islandRegistry,
+        mods[i],
+        chunk.browser,
+        name,
+        [],
+      );
+    }
   }
 
   async prepare(): Promise<void> {

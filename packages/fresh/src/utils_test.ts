@@ -79,6 +79,24 @@ Deno.test("UniqueNamer - generates unique name for same names", () => {
   expect(namer.getUniqueName("foo")).toEqual("foo_1");
 });
 
+Deno.test("UniqueNamer - reserves suffixed names it hands out", () => {
+  const namer = new UniqueNamer();
+  expect(namer.getUniqueName("Counter")).toEqual("Counter");
+  expect(namer.getUniqueName("Counter")).toEqual("Counter_1");
+  // A literal request for an already emitted suffixed name must not
+  // collide with it.
+  expect(namer.getUniqueName("Counter_1")).toEqual("Counter_2");
+});
+
+Deno.test("UniqueNamer - skips taken names when suffixing", () => {
+  const namer = new UniqueNamer();
+  expect(namer.getUniqueName("foo_1")).toEqual("foo_1");
+  expect(namer.getUniqueName("foo")).toEqual("foo");
+  // `foo_1` is already taken by the literal request above.
+  expect(namer.getUniqueName("foo")).toEqual("foo_2");
+  expect(namer.getUniqueName("foo_2")).toEqual("foo_3");
+});
+
 Deno.test("UniqueNamer - accounts for JS syntax", () => {
   const namer = new UniqueNamer();
   expect(namer.getUniqueName("foo-bar")).toEqual("foo_bar");
